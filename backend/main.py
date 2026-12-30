@@ -4,6 +4,7 @@ from pydantic import BaseModel, Field
 import httpx, sqlite3, os, json, time
 from pathlib import Path
 from backend.deals import router as deals_router, product_image
+from backend.store_engine import router as independent_router
 
 ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_DB = Path('/tmp/kasban.sqlite3') if os.getenv('VERCEL') else ROOT / 'data' / 'kasban.sqlite3'
@@ -151,3 +152,4 @@ def watchlist():
     return {'queries': [dict(row) for row in rows]}
 
 app.include_router(deals_router)
+app.include_router(independent_router)

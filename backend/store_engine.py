@@ -1,196 +1,140 @@
-from __future__ import annotations
+"""KASBAN independent retailer search engine. Uses public Shopify predictive search endpoints only."""
+from fastapi import APIRouter, HTTPException, Query
+import asyncio, httpx, re, os, sqlite3, time, json, unicodedata
+from pathlib import Path
+from urllib.parse import urlparse
 
-import asyncio
-import re
-import unicodedata
-from collections import defaultdict
-from typing import Any
-from urllib.parse import urljoin
-
-import httpx
-from fastapi import APIRouter, Query
-
-router = APIRouter()
-TIMEOUT = httpx.Timeout(12.0, connect=5.0)
-HEADERS = {
-    "User-Agent": "Mozilla/5.0 (compatible; KASBAN Price Comparison; +https://kasban.com)",
-    "Accept": "application/json,text/plain,*/*",
-}
-
-SHOPIFY_STORES = [
-    {"id": "compumarts", "name": "Compumarts", "base": "https://www.compumarts.com"},
-    {"id": "dream2000", "name": "Dream 2000", "base": "https://dream2000.com"},
-    {"id": "kimo_store", "name": "Kimo Store", "base": "https://kimostore.net"},
+router = APIRouter(tags=["KASBAN independent price engine"])
+TIMEOUT = float(os.getenv("KASBAN_STORE_TIMEOUT", "9"))
+DB_PATH = Path(os.getenv("KASBAN_PRICE_DB", "/tmp/kasban-price-history.sqlite3" if os.getenv("VERCEL") else "data/kasban-price-history.sqlite3"))
+STORES = [
+    {"id":"compumarts","name":"Compumarts","domain":"https://www.compumarts.com","kind":"shopify","status":"active"},
+    {"id":"kimo_store","name":"Kimo Store","domain":"https://kimostore.net","kind":"shopify","status":"active"},
+    {"id":"dream2000","name":"Dream 2000","domain":"https://dream2000.com","kind":"shopify","status":"probe"},
 ]
-
-AUTH_REQUIRED_STORES = [
-    {"id": "noon", "name": "Noon", "status": "authorization_required"},
-    {"id": "jumia", "name": "Jumia", "status": "authorization_required"},
-    {"id": "amazon_eg", "name": "Amazon Egypt", "status": "authorization_required"},
-    {"id": "btech", "name": "B.TECH", "status": "authorization_required"},
-    {"id": "raya", "name": "Raya Shop", "status": "authorization_required"},
-    {"id": "2b", "name": "2B", "status": "authorization_required"},
-    {"id": "raneen", "name": "Raneen", "status": "authorization_required"},
-    {"id": "hyperone", "name": "Hyper One", "status": "authorization_required"},
+AUTH_STORES = [
+    {"id":"noon","name":"Noon","status":"authorization_required"},
+    {"id":"jumia","name":"Jumia","status":"authorization_required"},
+    {"id":"amazon_eg","name":"Amazon Egypt","status":"authorization_required"},
+    {"id":"btech","name":"B.TECH","status":"authorization_required"},
+    {"id":"raya","name":"Raya Shop","status":"authorization_required"},
+    {"id":"2b","name":"2B","status":"authorization_required"},
+    {"id":"raneen","name":"Raneen","status":"authorization_required"},
+    {"id":"hyperone","name":"Hyper One","status":"authorization_required"},
 ]
+ACCESSORY = re.compile(r"\b(case|cover|charger|cable|screen protector|tempered glass|glass|holder|earbuds|headphone|power ?bank|flash drive|mouse pad|controller|adapter|keyboard|sleeve|strap)\b|جراب|كفر|شاحن|كابل|وصلة|اسكرينة|سكرينة|حماية الشاشة|حامل|سماعة|باور ?بانك|فلاشة|ماوس|كيبورد", re.I)
+STOP = {"the","and","for","with","new","original","official","egypt","mobile","phone","smartphone","inch","dual","sim","5g","4g","gb","ram","storage","color","black","white","blue","green","red","جديد","موبايل","هاتف","اصلي","الاصلي","في","مصر"}
 
-# Conservative exclusions for phone searches: accessories must not be presented as phones.
-ACCESSORY_WORDS = {
-    "case", "cover", "charger", "cable", "adapter", "screen", "protector",
-    "glass", "holder", "stand", "powerbank", "power", "bank", "earphone",
-    "headphone", "earbuds", "flash", "drive", "mouse", "keyboard", "controller",
-    "جراب", "كفر", "شاحن", "كابل", "وصلة", "اسكرينة", "سكرينة", "حماية",
-    "حامل", "سماعة", "باور", "بنك", "فلاشة",
-}
-NON_PHONE_WORDS = {"macbook", "ipad", "watch", "laptop", "tablet", "ماكبوك", "ايباد", "ساعة"}
+def norm(s):
+    s = unicodedata.normalize("NFKD", str(s or "").lower())
+    s = "".join(c for c in s if not unicodedata.combining(c))
+    s = re.sub(r"[\u064b-\u065f\u0670ـ]", "", s)
+    s = s.replace("أ","ا").replace("إ","ا").replace("آ","ا").replace("ى","ي")
+    return re.sub(r"[^a-z0-9\u0600-\u06ff]+", " ", s).strip()
 
-def _price(value: Any):
+def tokens(s): return {x for x in norm(s).split() if x not in STOP and len(x)>1}
+def relevance(title, query):
+    a,b=tokens(title),tokens(query)
+    if not b: return 0
+    return len(a & b)/len(b)
+
+def is_accessory(title): return bool(ACCESSORY.search(title))
+def init_db():
+    DB_PATH.parent.mkdir(parents=True, exist_ok=True)
+    with sqlite3.connect(DB_PATH) as c:
+        c.execute("CREATE TABLE IF NOT EXISTS price_history (id INTEGER PRIMARY KEY, product_key TEXT NOT NULL, title TEXT NOT NULL, store_id TEXT NOT NULL, price REAL NOT NULL, url TEXT, checked_at INTEGER NOT NULL, UNIQUE(product_key,store_id,checked_at))")
+        c.execute("CREATE INDEX IF NOT EXISTS idx_history_key_time ON price_history(product_key,checked_at)")
+
+def product_key(title):
+    # Conservative key: normalized title retains model and capacity tokens.
+    return re.sub(r"\s+", " ", norm(title))
+
+def price_value(v):
     try:
-        p = float(value)
-        return p if p > 0 else None
-    except (TypeError, ValueError):
-        return None
+        n=float(v)
+        return n if n>0 else None
+    except (TypeError,ValueError): return None
 
-def _normal(value: str) -> str:
-    value = unicodedata.normalize("NFKD", value or "").lower()
-    value = re.sub(r"[\u064b-\u065f\u0670]", "", value)
-    value = value.replace("أ", "ا").replace("إ", "ا").replace("آ", "ا")
-    value = re.sub(r"[^a-z0-9\u0600-\u06ff]+", " ", value)
-    return " ".join(value.split())
-
-def _tokens(value: str) -> set[str]:
-    return set(_normal(value).split())
-
-def _is_accessory(title: str, query: str) -> bool:
-    q = _tokens(query)
-    t = _tokens(title)
-    # Apply phone accessory filtering only when the user is searching for a phone.
-    phone_query = bool(q & {"iphone", "mobile", "phone", "موبايل", "هاتف", "ايفون"})
-    if not phone_query:
-        return False
-    return bool(t & (ACCESSORY_WORDS | NON_PHONE_WORDS))
-
-def _shopify_products(payload: dict, store: dict) -> list[dict]:
-    resources = payload.get("resources", {}) if isinstance(payload, dict) else {}
-    results = resources.get("results", {}) if isinstance(resources, dict) else {}
-    products = results.get("products", []) if isinstance(results, dict) else []
-    out = []
+async def shopify_search(store, q, client):
+    url=store["domain"].rstrip("/")+"/search/suggest.json"
+    params={"q":q,"resources[ type ]":"product","resources[type]":"product","resources[limit]": "12","resources[options][unavailable_products]":"hide"}
+    r=await client.get(url,params=params)
+    if r.status_code != 200: return {"store":store["name"],"status":"error","http_status":r.status_code,"products":[]}
+    data=r.json(); products=((data.get("resources") or {}).get("results") or {}).get("products") or []
+    out=[]
     for p in products:
-        if not isinstance(p, dict):
-            continue
-        price = _price(p.get("price"))
+        title=(p.get("title") or "").strip()
+        if not title: continue
+        price=price_value(p.get("price"))
         if price is None:
-            for variant in p.get("variants") or []:
-                if isinstance(variant, dict) and _price(variant.get("price")):
-                    price = _price(variant.get("price"))
-                    break
-        if price is None:
-            continue
-        url = p.get("url") or ""
-        image = p.get("image")
-        if isinstance(image, dict):
-            image = image.get("url") or image.get("src")
-        out.append({
-            "store_id": store["id"], "store": store["name"],
-            "title": p.get("title") or p.get("name"),
-            "price_egp": price, "currency": "EGP",
-            "url": urljoin(store["base"], url),
-            "image": urljoin(store["base"], image) if image else None,
-            "product_id": str(p.get("id") or ""),
-            "source_type": "shopify_predictive_search",
-        })
-    return out
+            price=price_value(p.get("price_min"))
+        if price is None: continue
+        handle=p.get("url") or ("/products/"+p.get("handle", ""))
+        if not str(handle).startswith("http"): handle=store["domain"].rstrip("/")+"/"+str(handle).lstrip("/")
+        img=p.get("image") or p.get("featured_image")
+        if isinstance(img,dict): img=img.get("url") or img.get("src")
+        if img and str(img).startswith("//"): img="https:"+img
+        out.append({"store_id":store["id"],"store":store["name"],"title":title,"price_egp":price,"currency":"EGP","url":handle,"image":img,"product_id":str(p.get("id") or ""),"source_type":"shopify_predictive_search","checked_at":int(time.time())})
+    return {"store":store["name"],"status":"ok","http_status":200,"count":len(out),"products":out}
 
-async def search_shopify_store(client: httpx.AsyncClient, store: dict, query: str) -> dict:
-    endpoint = store["base"].rstrip("/") + "/search/suggest.json"
-    params = {
-        "q": query, "resources[type]": "product",
-        "resources[limit]": "10",
-        "resources[options][unavailable_products]": "hide",
-    }
-    try:
-        response = await client.get(endpoint, params=params)
-        if response.status_code in (403, 429):
-            return {"store": store["name"], "status": "blocked_or_rate_limited",
-                    "http_status": response.status_code, "count": 0, "products": []}
-        response.raise_for_status()
-        payload = response.json()
-        products = _shopify_products(payload, store)
-        return {"store": store["name"], "status": "ok" if products else "no_matches",
-                "http_status": response.status_code, "count": len(products), "products": products}
-    except httpx.HTTPStatusError as exc:
-        return {"store": store["name"], "status": "http_error",
-                "http_status": exc.response.status_code,
-                "error": "upstream_http_error", "count": 0, "products": []}
-    except httpx.TimeoutException:
-        return {"store": store["name"], "status": "timeout",
-                "error": "upstream_timeout", "count": 0, "products": []}
-    except Exception as exc:
-        return {"store": store["name"], "status": "error",
-                "error": type(exc).__name__, "count": 0, "products": []}
-
-def _match_key(title: str) -> str:
-    # Exact normalized title only: conservative matching avoids comparing
-    # different storage sizes/models as if they were the same product.
-    return _normal(title)
-
-@router.get("/api/independent/search")
-async def independent_search(q: str = Query(..., min_length=2, max_length=100)):
-    async with httpx.AsyncClient(timeout=TIMEOUT, headers=HEADERS,
-                                 follow_redirects=True) as client:
-        store_results = await asyncio.gather(
-            *(search_shopify_store(client, store, q) for store in SHOPIFY_STORES)
-        )
-
-    all_products = [p for result in store_results for p in result["products"]]
-    excluded_accessories = []
-    relevant = []
-    for p in all_products:
-        if _is_accessory(p.get("title") or "", q):
-            excluded_accessories.append(p)
+async def search_stores(q):
+    headers={"Accept":"application/json","User-Agent":"KASBAN-price-engine/1.0 (+https://kasban.com)"}
+    async with httpx.AsyncClient(timeout=TIMEOUT,headers=headers,follow_redirects=True) as client:
+        tasks=[shopify_search(s,q,client) for s in STORES if s["kind"]=="shopify"]
+        results=await asyncio.gather(*tasks,return_exceptions=True)
+    checked=[]; all_products=[]
+    for store,result in zip([s for s in STORES if s["kind"]=="shopify"],results):
+        if isinstance(result,Exception):
+            checked.append({"store":store["name"],"status":"error","error":type(result).__name__,"products":[]})
         else:
-            relevant.append(p)
+            checked.append(result); all_products.extend(result.get("products",[]))
+    return checked,all_products
 
-    groups = defaultdict(list)
-    for p in relevant:
-        key = _match_key(p.get("title") or "")
-        if key:
-            groups[key].append(p)
+def save_history(items):
+    init_db(); now=int(time.time())
+    with sqlite3.connect(DB_PATH) as c:
+        for p in items:
+            c.execute("INSERT OR IGNORE INTO price_history(product_key,title,store_id,price,url,checked_at) VALUES(?,?,?,?,?,?)",(product_key(p["title"]),p["title"],p["store_id"],p["price_egp"],p["url"],p.get("checked_at") or now))
 
-    matched = []
-    for key, offers in groups.items():
-        distinct = {offer["store_id"] for offer in offers}
-        if len(distinct) >= 2:
-            offers.sort(key=lambda x: x["price_egp"])
-            matched.append({
-                "match_key": key,
-                "title": offers[0]["title"],
-                "offers_count": len(offers),
-                "best_price_egp": offers[0]["price_egp"],
-                "best_store": offers[0]["store"],
-                "offers": offers,
-            })
-    matched.sort(key=lambda x: x["best_price_egp"])
-    relevant.sort(key=lambda x: x["price_egp"])
-
-    return {
-        "brand": "KASBAN",
-        "source": "KASBAN independent connectors",
-        "query": q,
-        "count": len(relevant),
-        "stores_checked": [
-            {k: v for k, v in result.items() if k != "products"}
-            for result in store_results
-        ],
-        "products": relevant,
-        "excluded_accessories_count": len(excluded_accessories),
-        "matched_products_count": len(matched),
-        "matched_products": matched,
-        "authorization_required": AUTH_REQUIRED_STORES,
-        "notice": "المقارنة بتظهر فقط عند تطابق اسم المنتج حرفيًا بين متجرين؛ عدم ظهور مقارنة لا يعني عدم وجود المنتج.",
-    }
+def group_exact(items):
+    groups={}
+    for p in items:
+        k=product_key(p["title"])
+        groups.setdefault(k,[]).append(p)
+    out=[]
+    for k,offers in groups.items():
+        # Same exact normalized title only; no fuzzy false comparisons.
+        by_store={}
+        for o in offers:
+            if o["store_id"] not in by_store or o["price_egp"]<by_store[o["store_id"]]["price_egp"]: by_store[o["store_id"]]=o
+        sorted_offers=sorted(by_store.values(),key=lambda x:x["price_egp"])
+        best=sorted_offers[0]
+        out.append({"product_key":k,"name":best["title"],"image":best.get("image"),"offers":sorted_offers,"best_offer":best,"stores_count":len(sorted_offers),"comparison_status":"multi_store" if len(sorted_offers)>1 else "single_store"})
+    return sorted(out,key=lambda x:(-x["stores_count"],x["best_offer"]["price_egp"]))
 
 @router.get("/api/independent/stores")
-async def independent_stores():
-    return {"active_direct_connectors": SHOPIFY_STORES,
-            "authorization_required": AUTH_REQUIRED_STORES}
+def independent_stores():
+    return {"brand":"KASBAN","active":[{"id":s["id"],"name":s["name"],"status":s["status"]} for s in STORES],"authorization_required":AUTH_STORES,"note":"المتاجر التي تتطلب تصريحًا أو Feed رسميًا غير مفعّلة."}
+
+@router.get("/api/independent/search")
+async def independent_search(q: str=Query(...,min_length=2,max_length=120),include_accessories: bool=False):
+    q=q.strip(); checked,raw=await search_stores(q)
+    if not include_accessories and len(tokens(q))<=2:
+        raw=[p for p in raw if not is_accessory(p["title"])]
+    # Query relevance filter reduces broad Shopify suggestions. Keep exact model tokens.
+    threshold=0.5 if len(tokens(q))>1 else 1.0
+    matched=[p for p in raw if relevance(p["title"],q)>=threshold]
+    save_history(matched)
+    groups=group_exact(matched)
+    return {"brand":"KASBAN","source":"independent retailer connectors","query":q,"count":len(matched),"matched_products_count":len(groups),"stores_checked":checked,"products":matched,"comparisons":groups,"authorization_required":AUTH_STORES,"checked_at":int(time.time()),"notice":"النتائج من المتاجر المتصلة مباشرة فقط. المقارنة متعددة المتاجر تظهر عند تطابق اسم المنتج بالكامل؛ لا نخمّن تطابق الموديلات."}
+
+@router.get("/api/independent/history")
+def independent_history(product: str=Query(...,min_length=2),days:int=Query(30,ge=1,le=365)):
+    init_db(); key=product_key(product); since=int(time.time())-days*86400
+    with sqlite3.connect(DB_PATH) as c:
+        rows=c.execute("SELECT title,store_id,price,url,checked_at FROM price_history WHERE product_key=? AND checked_at>=? ORDER BY checked_at",(key,since)).fetchall()
+    vals=[r[2] for r in rows]
+    return {"brand":"KASBAN","product":product,"days":days,"observations":len(rows),"lowest_price_egp":min(vals) if vals else None,"highest_price_egp":max(vals) if vals else None,"average_price_egp":round(sum(vals)/len(vals),2) if vals else None,"history":[{"title":r[0],"store_id":r[1],"price_egp":r[2],"url":r[3],"checked_at":r[4]} for r in rows],"note":"سجل الأسعار يبدأ من تاريخ تشغيل المحرك، ولا يمثل تاريخًا سابقًا غير مرصود."}
+
+@router.get("/api/independent/health")
+def independent_health(): return {"ok":True,"engine":"KASBAN Independent Price Engine","version":"1.0.0","active_connectors":len(STORES)}

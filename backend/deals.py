@@ -128,7 +128,9 @@ def available_offers(product):
     raw = product.get("offers") or []
     if not isinstance(raw, list):
         return []
-    offers, seen_stores = [], set()
+
+    # Keep the cheapest valid offer for each retailer (not the first one returned).
+    best_by_store = {}
     for item in raw:
         if not isinstance(item, dict):
             continue
@@ -138,21 +140,21 @@ def available_offers(product):
             continue
         if price <= 0 or item.get("in_stock") is False:
             continue
-        store = str(item.get("store") or "متجر").strip()
+
+        store = str(item.get("store") or item.get("store_name") or "متجر").strip()
         store_id = str(item.get("store_id") or store).strip().lower()
-        # Count each retailer once; keep its cheapest valid offer.
-        if store_id in seen_stores:
-            continue
-        seen_stores.add(store_id)
-        offers.append({
+        offer = {
             "store": store,
             "store_id": item.get("store_id"),
             "price_egp": price,
             "in_stock": item.get("in_stock", True),
             "link": item.get("link") or item.get("url") or item.get("product_url"),
             "checked_at": item.get("checked_at")
-        })
-    return sorted(offers, key=lambda item: item["price_egp"])
+        }
+        if store_id not in best_by_store or price < best_by_store[store_id]["price_egp"]:
+            best_by_store[store_id] = offer
+
+    return sorted(best_by_store.values(), key=lambda item: item["price_egp"])
 
 
 def make_deal(product):
@@ -193,43 +195,100 @@ def make_deal(product):
 
 
 async def build_snapshot():
-    headers = {"Accept": "application/json", "User-Agent": "KASBAN-daily-deals/1.1"}
+    headers = {"Accept": "application/json", "User-Agent": "KASBAN-daily-deals/1.2-diagnostic"}
     semaphore = asyncio.Semaphore(5)
 
+    search_stats = []
     async with httpx.AsyncClient(timeout=18, headers=headers, follow_redirects=True) as client:
         async def one_search(term):
             async with semaphore:
                 try:
                     response = await client.get(API + "/search", params={"q": term, "limit": 10})
                     if response.status_code != 200:
-                        return []
-                    return products_from(response.json())
-                except Exception:
-                    return []
+                        return {"term": term, "status": response.status_code, "products": []}
+                    try:
+                        payload = response.json()
+                    except Exception:
+                        return {"term": term, "status": response.status_code, "products": [],
+                                "parse_error": "response_not_json"}
+                    rows = products_from(payload)
+                    return {"term": term, "status": response.status_code, "products": rows,
+                            "payload_type": type(payload).__name__,
+                            "payload_keys": list(payload.keys())[:20] if isinstance(payload, dict) else []}
+                except Exception as exc:
+                    return {"term": term, "status": "exception", "products": [],
+                            "error": type(exc).__name__}
 
-        batches = await asyncio.gather(*(one_search(term) for term in SEARCH_TERMS))
+        search_stats = await asyncio.gather(*(one_search(term) for term in SEARCH_TERMS))
 
     unique = {}
-    for batch in batches:
-        for product in batch:
+    duplicate_keys = 0
+    for result in search_stats:
+        for product in result["products"]:
             if not isinstance(product, dict):
                 continue
-            key = str(product.get("model_code") or product.get("name") or product.get("title") or "").strip().lower()
-            if key:
+            key = str(
+                product.get("model_code") or product.get("name") or
+                product.get("title") or product.get("product_name") or ""
+            ).strip().lower()
+            if not key:
+                continue
+            if key in unique:
+                duplicate_keys += 1
+            # Prefer the duplicate record with more offers, instead of blindly
+            # overwriting a richer product record with a poorer search result.
+            previous = unique.get(key)
+            if previous is None or len(product.get("offers") or []) > len(previous.get("offers") or []):
                 unique[key] = product
 
+    rejection = {
+        "missing_name": 0,
+        "no_valid_offer_or_less_than_minimum_stores": 0,
+        "price_gap_below_threshold": 0,
+        "qualified": 0
+    }
+    offers_products = 0
+    total_raw_offers = 0
+    total_valid_store_offers = 0
     deals = []
     product_by_key = {}
+
     for key, product in unique.items():
+        raw_offers = product.get("offers") or []
+        if isinstance(raw_offers, list):
+            total_raw_offers += len(raw_offers)
+        offers = available_offers(product)
+        if offers:
+            offers_products += 1
+            total_valid_store_offers += len(offers)
+
+        name = product.get("name") or product.get("title") or product.get("product_name")
+        if not name:
+            rejection["missing_name"] += 1
+            continue
+        if len(offers) < MIN_STORES:
+            rejection["no_valid_offer_or_less_than_minimum_stores"] += 1
+            continue
+
+        cheapest = offers[0]["price_egp"]
+        reference_price = offers[1]["price_egp"]
+        if reference_price <= cheapest:
+            rejection["price_gap_below_threshold"] += 1
+            continue
+        discount = (reference_price - cheapest) / reference_price * 100
+        if discount < MIN_DISCOUNT_PERCENT:
+            rejection["price_gap_below_threshold"] += 1
+            continue
+
         deal = make_deal(product)
         if deal:
             deals.append(deal)
             product_by_key[key] = product
+            rejection["qualified"] += 1
 
     deals.sort(key=lambda item: (-item["discount_percent"], item["price_egp"]))
     selected = deals[:MAX_DEALS]
 
-    # Resolve missing images only for the strongest deals, in parallel.
     image_jobs = []
     image_deals = []
     for deal in selected[:IMAGE_LIMIT]:
@@ -246,6 +305,28 @@ async def build_snapshot():
                 deal["image"] = image
 
     now = int(time.time())
+    successful_searches = sum(1 for item in search_stats if item.get("status") == 200)
+    failed_searches = [item for item in search_stats if item.get("status") != 200]
+    diagnostics = {
+        "search_terms_total": len(SEARCH_TERMS),
+        "searches_succeeded": successful_searches,
+        "searches_failed": len(failed_searches),
+        "failed_search_details": [
+            {"term": item.get("term"), "status": item.get("status"),
+             "error": item.get("error"), "parse_error": item.get("parse_error")}
+            for item in failed_searches
+        ],
+        "products_received_total": sum(len(item.get("products", [])) for item in search_stats),
+        "unique_products": len(unique),
+        "duplicate_product_keys": duplicate_keys,
+        "products_with_any_valid_store_offer": offers_products,
+        "raw_offers_total": total_raw_offers,
+        "valid_distinct_store_offers_total": total_valid_store_offers,
+        "rejections": rejection,
+        "sample_product_keys": list(unique.keys())[:8],
+        "sample_product_fields": list(next(iter(unique.values())).keys())[:30] if unique else []
+    }
+
     return {
         "brand": "KASBAN",
         "source": "Arkhas Feen API",
@@ -259,6 +340,7 @@ async def build_snapshot():
             "minimum_price_gap_percent": MIN_DISCOUNT_PERCENT,
             "searched_categories": len(SEARCH_TERMS)
         },
+        "diagnostics": diagnostics,
         "deals": selected
     }
 
@@ -322,4 +404,4 @@ async def refresh_daily_deals(authorization: str = Header(default="")):
         raise HTTPException(401, "مش مسموح بتشغيل تحديث العروض.")
     payload = await build_snapshot()
     await save_snapshot_to_github(payload)
-    return {"ok": True, "count": payload["count"], "updated_at": payload["updated_at_iso"]}
+    return {"ok": True, "count": payload["count"], "updated_at": payload["updated_at_iso"], "diagnostics": payload.get("diagnostics", {})}

@@ -1,0 +1,54 @@
+name: KASBAN Daily Deals
+
+on:
+  schedule:
+    # 03:15 UTC = 05:15 Cairo time (UTC+2)
+    - cron: "15 3 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  refresh:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Build today's deals from Arkhas Feen API
+        env:
+          KASBAN_BACKEND_URL: https://kasban-backend.vercel.app
+          KASBAN_DEALS_CRON_SECRET: ${{ secrets.KASBAN_DEALS_CRON_SECRET }}
+        run: |
+          if [ -z "$KASBAN_DEALS_CRON_SECRET" ]; then
+            echo "Missing repository secret KASBAN_DEALS_CRON_SECRET"
+            exit 1
+          fi
+          mkdir -p data
+          curl --fail --silent --show-error \
+            -X POST "$KASBAN_BACKEND_URL/api/deals/build" \
+            -H "X-Kasban-Cron-Secret: $KASBAN_DEALS_CRON_SECRET" \
+            -H "Accept: application/json" \
+            -o data/daily-deals.json
+          python - <<'PY'
+          import json
+          from pathlib import Path
+          p = Path("data/daily-deals.json")
+          data = json.loads(p.read_text(encoding="utf-8"))
+          print("Deals generated:", data.get("count", 0))
+          if not isinstance(data.get("deals"), list):
+              raise SystemExit("Invalid deals payload")
+          PY
+
+      - name: Commit daily snapshot
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add data/daily-deals.json
+          if git diff --cached --quiet; then
+            echo "No daily deal changes to commit."
+          else
+            git commit -m "Update KASBAN daily deals"
+            git push
+          fi

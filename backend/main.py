@@ -260,7 +260,54 @@ def watchlist():
 
     finally:
         c.close()
+@app.get('/api/compare')
+async def compare(q: str):
+    q = q.strip()
 
+    if len(q) < 2:
+        raise HTTPException(422, 'اكتب اسم المنتج أو الموديل.')
+
+    data = await source_search(q)
+    rows = extract(data)
+
+    results = []
+
+    for product in rows:
+        offers = product.get('offers') or []
+
+        available = [
+            offer for offer in offers
+            if isinstance(offer, dict)
+            and offer.get('in_stock') is True
+            and isinstance(offer.get('price_egp'), (int, float))
+            and offer.get('price_egp') > 0
+        ]
+
+        available.sort(key=lambda x: x['price_egp'])
+
+        results.append({
+            'name': product.get('name') or product.get('title'),
+            'model_code': product.get('model_code'),
+            'available': bool(available),
+            'offers_count': len(available),
+            'best_offer': available[0] if available else None,
+            'offers': available,
+            'price_check': product.get('price_check')
+        })
+
+    results.sort(
+        key=lambda x: (
+            not x['available'],
+            x['best_offer']['price_egp'] if x['best_offer'] else float('inf')
+        )
+    )
+
+    return {
+        'brand': 'KASBAN',
+        'query': q,
+        'count': len(results),
+        'products': results
+    }
     return {
         'queries': [dict(r) for r in rows]
     }

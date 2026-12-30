@@ -4,5 +4,11 @@
     "app.py": {
       "maxDuration": 30
     }
-  }
+  },
+  "crons": [
+    {
+      "path": "/api/deals/refresh",
+      "schedule": "15 3 * * *"
+    }
+  ]
 }

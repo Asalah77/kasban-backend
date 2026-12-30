@@ -1,0 +1,11 @@
+services:
+  - type: web
+    name: kasban-backend
+    runtime: python
+    plan: free
+    buildCommand: pip install -r requirements.txt
+    startCommand: uvicorn backend.main:app --host 0.0.0.0 --port $PORT
+    healthCheckPath: /api/health
+    envVars:
+      - key: KASBAN_ALLOWED_ORIGINS
+        value: https://statuesque-churros-58845d.netlify.app

@@ -147,3 +147,8 @@ def catalog(q: str=''):
 def watchlist():
     c=db(); rows=c.execute('SELECT query,enabled,last_run FROM searches ORDER BY query').fetchall(); c.close()
     return {'queries':[dict(r) for r in rows]}
+    
+# KASBAN daily deals API
+from backend.deals import router as deals_router
+app.include_router(deals_router)
+
